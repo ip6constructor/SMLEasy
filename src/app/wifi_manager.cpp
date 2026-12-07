@@ -7,6 +7,7 @@
 #include "esp_netif.h"
 #include "esp_sntp.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
@@ -24,6 +25,11 @@ static int s_retry = 0;
 static constexpr int kMaxRetry = 5;
 static bool s_wifi_initialized = false;
 static bool s_sntp_started = false;
+// Set once STA has connected at least once; gates the disconnect-reboot watchdog so it
+// does not fire while the device has never had credentials/connectivity (AP-only setup).
+static bool s_sta_ever_connected = false;
+// Timestamp (esp_timer, us) of the first disconnect in the current outage; 0 = currently connected.
+static int64_t s_disconnect_since_us = 0;
 
 static void start_sntp_once()
 {
@@ -51,7 +57,27 @@ static void wifi_event_handler(void* arg, esp_event_base_t base,
                                 int32_t id, void* data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        if (s_retry < kMaxRetry) {
+        app::WifiManager::get().notify_sta_disconnected();
+
+        if (s_sta_ever_connected) {
+            // Runtime loss after a successful connection: keep retrying indefinitely, and
+            // if the link stays down continuously for too long, reboot as a last resort.
+            if (s_disconnect_since_us == 0) {
+                s_disconnect_since_us = esp_timer_get_time();
+            } else {
+                const int64_t down_ms = (esp_timer_get_time() - s_disconnect_since_us) / 1000;
+                if (down_ms >= static_cast<int64_t>(app::WifiManager::kWifiLostRebootMs)) {
+                    ESP_LOGE(TAG, "WiFi lost for %lld ms - rebooting", static_cast<long long>(down_ms));
+                    app::AppState::get().push_log("E", TAG, "WiFi lost for over 1h - rebooting device");
+                    esp_restart();
+                }
+            }
+            esp_wifi_connect();
+            ESP_LOGI(TAG, "STA reconnect attempt (down for %lld ms)",
+                     static_cast<long long>((esp_timer_get_time() - s_disconnect_since_us) / 1000));
+        } else if (s_retry < kMaxRetry) {
+            // Initial connection attempt (never connected yet): bounded retries, start()/reconnect()
+            // falls back to AP once start_sta()'s wait times out.
             esp_wifi_connect();
             ++s_retry;
             ESP_LOGI(TAG, "STA reconnect attempt %d/%d", s_retry, kMaxRetry);
@@ -63,6 +89,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t base,
         char buf[20];
         snprintf(buf, sizeof(buf), IPSTR, IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(s_wifi_eg, STA_CONNECTED_BIT);
+        app::WifiManager::get().notify_sta_reconnected();
         ESP_LOGI(TAG, "STA IP: %s", buf);
 #if CONFIG_LWIP_IPV6
         esp_netif_t* netif = event->esp_netif;
@@ -215,12 +242,26 @@ bool WifiManager::start()
     return false;
 }
 
+void WifiManager::notify_sta_disconnected()
+{
+    sta_connected_ = false;
+    ip_.clear();
+}
+
+void WifiManager::notify_sta_reconnected()
+{
+    sta_connected_ = true;
+    s_sta_ever_connected = true;
+    s_disconnect_since_us = 0;
+}
+
 bool WifiManager::reconnect(const std::string& ssid, const std::string& pass)
 {
     if (ssid.empty() || !s_wifi_initialized || !s_wifi_eg) return false;
     sta_connected_ = false;
     ap_active_ = false;
     ip_.clear();
+    s_disconnect_since_us = 0;
     xEventGroupClearBits(s_wifi_eg, STA_CONNECTED_BIT | STA_FAILED_BIT);
     esp_wifi_stop();
     const bool connected = start_sta(ssid, pass);

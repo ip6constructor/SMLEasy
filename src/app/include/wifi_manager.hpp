@@ -11,6 +11,8 @@ class WifiManager {
 public:
     static constexpr uint32_t kStaTimeoutMs = 30000;
     static constexpr uint32_t kApFallbackWindowMs = 20u * 60u * 1000u;
+    /// If STA stays disconnected (after having been connected once) for this long, reboot as a last resort.
+    static constexpr uint32_t kWifiLostRebootMs = 60u * 60u * 1000u;
 
     static WifiManager& get();
 
@@ -30,6 +32,10 @@ public:
     [[nodiscard]] bool is_in_local_ip6_prefix(const uint8_t* peer_address) const;
     [[nodiscard]] std::string ap_ssid()          const { return ap_ssid_; }
     [[nodiscard]] std::string sta_ssid()         const { return sta_ssid_; }
+
+    /// Called by the WiFi event handler when the STA link drops/comes back; not for application use.
+    void notify_sta_disconnected();
+    void notify_sta_reconnected();
 
 private:
     WifiManager() = default;
